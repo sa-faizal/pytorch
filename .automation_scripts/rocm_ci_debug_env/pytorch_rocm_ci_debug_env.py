@@ -1143,5 +1143,274 @@ def main() -> int:
     return 0
 
 
+def artifact_url_exists(url: str) -> bool:
+    request = urllib.request.Request(
+        url,
+        method="HEAD",
+        headers={"User-Agent": "pytorch-rocm-ci-debug-env"},
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=60) as response:
+            return 200 <= response.status < 300
+    except urllib.error.HTTPError:
+        return False
+
+
+def workflow_run_candidates(
+    workflow_filename: str,
+    *,
+    branch: str,
+    commit: str | None,
+    token: str | None,
+) -> list[tuple[str, int]]:
+    encoded_wf = urllib.parse.quote(workflow_filename, safe="")
+    if commit:
+        head_sha = github_commit_full_sha(commit, token)
+        query = urllib.parse.urlencode({"head_sha": head_sha, "per_page": "30"})
+    else:
+        query = urllib.parse.urlencode(
+            {"branch": branch, "status": "success", "per_page": "30"}
+        )
+    url = (
+        f"https://api.github.com/repos/{REPO_OWNER}/{REPO_NAME}/"
+        f"actions/workflows/{encoded_wf}/runs?{query}"
+    )
+    payload = github_get_json_or_fail(url, token, what=f"runs for {workflow_filename}")
+    runs = payload.get("workflow_runs") if isinstance(payload, dict) else None
+    if not isinstance(runs, list) or not runs:
+        raise CliError("GitHub API returned no workflow_runs for this workflow")
+
+    def sort_key(run: Any) -> datetime:
+        created = run.get("created_at") if isinstance(run, dict) else None
+        if not isinstance(created, str):
+            return datetime.min.replace(tzinfo=timezone.utc)
+        try:
+            return parse_github_datetime(created)
+        except ValueError:
+            return datetime.min.replace(tzinfo=timezone.utc)
+
+    candidates: list[tuple[str, int]] = []
+    for run in sorted(runs, key=sort_key, reverse=True):
+        if not isinstance(run, dict):
+            continue
+        run_id = run.get("id")
+        head_sha = run.get("head_sha")
+        if isinstance(run_id, int) and isinstance(head_sha, str) and head_sha:
+            candidates.append((head_sha, run_id))
+    return candidates
+
+
+def resolve_publish_workflow(
+    workflow: str,
+    *,
+    branch: str,
+    commit: str | None,
+    token: str | None,
+) -> tuple[WorkflowResolution, int, str]:
+    workflow_filename = workflow if workflow.endswith(".yml") else f"{workflow}.yml"
+    last_error: Exception | None = None
+    for head_sha, run_id in workflow_run_candidates(
+        workflow_filename,
+        branch=branch,
+        commit=commit,
+        token=token,
+    ):
+        try:
+            resolved = resolve_workflow_via_github(head_sha, workflow_filename[:-4], token)
+            artifact_url = artifact_zip_url(run_id, resolved.build_label)
+            if not artifact_url_exists(artifact_url):
+                print(
+                    f"artifact-missing: run={run_id} label={resolved.build_label}",
+                    file=sys.stderr,
+                )
+                continue
+            return resolved, run_id, artifact_url
+        except CliError as exc:
+            last_error = exc
+            continue
+    if last_error:
+        raise CliError(f"no usable workflow run found; last error: {last_error}") from last_error
+    raise CliError("no usable workflow run found with a public artifacts.zip")
+
+
+def run_checked(command: list[str]) -> str:
+    completed = subprocess.run(command, capture_output=True, text=True)
+    if completed.returncode != 0:
+        detail = (completed.stderr or completed.stdout).strip()
+        raise RuntimeError(f"{command[0]} failed ({completed.returncode}): {detail}")
+    return completed.stdout.strip()
+
+
+def docker_run_publish_container(image_ref: str, head_sha: str, branch: str) -> str:
+    command: list[str] = [
+        "docker",
+        "run",
+        "-i",
+        "-e",
+        f"BRANCH={branch}",
+        "-e",
+        f"SHA1={head_sha}",
+    ]
+    for key, val in DOCKER_RUN_ENV_LITERAL:
+        command.extend(["-e", f"{key}={val}"])
+    command.extend(
+        [
+            "--ulimit",
+            "stack=10485760:83886080",
+            "--security-opt",
+            "seccomp=unconfined",
+            "--cap-add=SYS_PTRACE",
+            "--shm-size=8g",
+            "--detach",
+            "--network=host",
+            "-w",
+            CONTAINER_HOME_DIR,
+            image_ref,
+            "sleep",
+            "infinity",
+        ]
+    )
+    return run_checked(command)
+
+
+def docker_exec_root_bash(container_id: str, script: str) -> None:
+    completed = subprocess.run(["docker", "exec", "-u", "root", container_id, "bash", "-lc", script])
+    if completed.returncode != 0:
+        raise RuntimeError(f"docker exec failed with exit code {completed.returncode}")
+
+
+def publish_container_setup_script(commit: str, artifact_url: str) -> str:
+    return f"""
+set -euo pipefail
+command -v unzip >/dev/null 2>&1 || {{ apt-get update -qq && apt-get install -y -qq unzip; }}
+command -v curl >/dev/null 2>&1 || {{ apt-get update -qq && apt-get install -y -qq curl; }}
+WORK={CONTAINER_REPO_DIR}
+rm -rf "$WORK"
+git clone --filter=blob:none --no-checkout {PYTORCH_CLONE_URL} "$WORK"
+cd "$WORK"
+git fetch --depth 1 origin {commit} || git fetch origin {commit}
+git checkout --detach {commit}
+mkdir -p /workspace
+ln -sfn "$WORK" /workspace/pytorch
+curl -fSL -o artifacts.zip "{artifact_url}"
+unzip -o -q artifacts.zip
+pip install dist/*.whl
+# Verify from outside the repo so the source tree's torch/ package does not shadow the wheel.
+( cd /tmp && python -c "import torch; print('torch', torch.__version__)" )
+"""
+
+
+def write_github_output(values: dict[str, str]) -> None:
+    output_path = os.environ.get("GITHUB_OUTPUT")
+    if not output_path:
+        return
+    with Path(output_path).open("a", encoding="utf-8") as output:
+        for key, value in values.items():
+            print(f"{key}={value}", file=output)
+
+
+def publish_prepared_container(
+    container_id: str,
+    resolved: WorkflowResolution,
+    *,
+    image: str,
+    tag: str,
+    push: bool,
+) -> tuple[str, str]:
+    date = datetime.now(timezone.utc).strftime("%Y%m%d")
+    dated_tag = f"nightly-{date}-{resolved.head_sha[:7]}"
+    primary = f"{image}:{tag}"
+    dated = f"{image}:{dated_tag}"
+    source_image = ghcr_image_ref(resolved.image_stem, resolved.docker_directory_sha)
+    run_checked(
+        [
+            "docker",
+            "commit",
+            "--change",
+            f"WORKDIR {CONTAINER_REPO_DIR}",
+            "--change",
+            f"LABEL pytorch.repo={REPO_OWNER}/{REPO_NAME}",
+            "--change",
+            f"LABEL pytorch.commit={resolved.head_sha}",
+            "--change",
+            f"LABEL pytorch.source_image={source_image}",
+            container_id,
+            primary,
+        ]
+    )
+    run_checked(["docker", "tag", primary, dated])
+    if push:
+        subprocess.run(["docker", "push", primary], check=True)
+        subprocess.run(["docker", "push", dated], check=True)
+    return tag, dated_tag
+
+
+def parse_publish_arguments(argv: list[str]) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Prepare a PyTorch ROCm CI container, commit it to an image, and optionally push tags."
+    )
+    parser.add_argument("--workflow", default="trunk.yml")
+    parser.add_argument("--branch", default="main")
+    parser.add_argument("--commit", default="")
+    parser.add_argument("--image", required=True, help="Image without tag, e.g. docker.io/rocm/pytorch-nightly")
+    parser.add_argument("--tag", default="nightly", help="Primary tag to publish")
+    parser.add_argument("--push", action="store_true", help="Push primary and dated tags")
+    return parser.parse_args(argv)
+
+
+def publish_main(argv: list[str]) -> int:
+    args = parse_publish_arguments(argv)
+    token = github_api_token()
+    try:
+        resolved, run_id, artifact_url = resolve_publish_workflow(
+            args.workflow,
+            branch=args.branch,
+            commit=args.commit.strip() or None,
+            token=token,
+        )
+        image_ref = ghcr_image_ref(resolved.image_stem, resolved.docker_directory_sha)
+        print(f"commit       = {resolved.head_sha}")
+        print(f"run_id       = {run_id}")
+        print(f"image_ref    = {image_ref}")
+        print(f"build_label  = {resolved.build_label}")
+        print(f"artifact_url = {artifact_url}")
+
+        pull_workflow_image(resolved.image_stem, resolved.docker_directory_sha)
+        container_id: str | None = None
+        try:
+            container_id = docker_run_publish_container(image_ref, resolved.head_sha, args.branch)
+            docker_exec_root_bash(
+                container_id,
+                publish_container_setup_script(resolved.head_sha, artifact_url),
+            )
+            primary_tag, dated_tag = publish_prepared_container(
+                container_id,
+                resolved,
+                image=args.image,
+                tag=args.tag,
+                push=args.push,
+            )
+            write_github_output(
+                {
+                    "commit": resolved.head_sha,
+                    "short_sha": resolved.head_sha[:7],
+                    "run_id": str(run_id),
+                    "image_ref": image_ref,
+                    "artifact_url": artifact_url,
+                    "build_label": resolved.build_label,
+                    "primary_tag": primary_tag,
+                    "dated_tag": dated_tag,
+                }
+            )
+            return 0
+        finally:
+            if container_id:
+                subprocess.run(["docker", "rm", "-f", container_id], capture_output=True, text=True)
+    except (CliError, RuntimeError, subprocess.CalledProcessError) as exc:
+        return cli_fail(str(exc))
+
+
 if __name__ == "__main__":
+    if len(sys.argv) > 1 and sys.argv[1] == "publish":
+        raise SystemExit(publish_main(sys.argv[2:]))
     raise SystemExit(main())
